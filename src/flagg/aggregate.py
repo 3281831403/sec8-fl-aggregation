@@ -49,7 +49,8 @@ def parse_round(raw):
     """Parse one aggregation round into a canonical record."""
     if not isinstance(raw, dict):
         return None
-    if not str(raw.get("version", "")).startswith("fl-"):
+    # Clause 1: the manifest version must equal the agreed string in full.
+    if raw.get("version") != VERSION:
         return None
     rnd = raw.get("round")
     if not isinstance(rnd, int) or isinstance(rnd, bool) or rnd < 1:
@@ -72,11 +73,13 @@ def parse_round(raw):
         if not isinstance(client, dict):
             return None
         name = client.get("client")
-        if not _client_ok(name):
+        # Clause 2: valid name and no duplicate within the manifest.
+        if not _client_ok(name) or name in seen:
             return None
         seen.add(name)
         samples = client.get("samples")
-        if not isinstance(samples, int) or isinstance(samples, bool) or not 0 <= samples <= MAX_SAMPLES:
+        # Clause 2: sample count is in [1, 1_000_000].
+        if not isinstance(samples, int) or isinstance(samples, bool) or not 1 <= samples <= MAX_SAMPLES:
             return None
         vector = client.get("vector")
         if not _vector_ok(vector):
@@ -89,9 +92,11 @@ def parse_round(raw):
         return None
     dropped_names = []
     for name in dropped:
+        # Clause 3: dropped names must be manifest clients, unique and valid.
         if not _client_ok(name) or name not in seen or name in dropped_names:
             return None
         dropped_names.append(name)
+    # Clause 3: the dropout list must not cover every client.
     if len(dropped_names) >= len(folded):
         return None
     return {
@@ -106,20 +111,36 @@ def parse_round(raw):
 
 
 def clip_vector(values, bound):
-    """Clip a vector onto the integer sphere of the given radius."""
+    """Clip a vector onto the integer sphere of the given radius.
+
+    Clause 4: compare the exact Euclidean norm with the radius via
+    ``sum(v^2) <= bound^2``. When the norm exceeds the radius the vector is
+    scaled by ``bound / norm`` and every component is truncated toward zero
+    using exact integer arithmetic (no floating-point rounding). A radius of
+    zero, a non-integer or an out-of-range value is invalid.
+    """
     if not _vector_ok(values):
         return None
     if not isinstance(bound, int) or isinstance(bound, bool) or not 1 <= bound <= MAX_CLIP:
         return None
     sumsq = sum(value * value for value in values)
-    norm = math.isqrt(sumsq)
-    if norm <= bound:
+    if sumsq <= bound * bound:
         return list(values)
-    return [_trunc_div(value * bound, norm + 1) for value in values]
+    clipped = []
+    for value in values:
+        # floor(|v| * b / sqrt(S)) == isqrt((|v|*b)^2 // S); restore sign.
+        scaled = abs(value) * bound
+        magnitude = math.isqrt((scaled * scaled) // sumsq)
+        clipped.append(magnitude if value >= 0 else -magnitude)
+    return clipped
 
 
 def weight(update, total_samples):
-    """Return one client's share in per-million units."""
+    """Return one client's share in per-million units.
+
+    Clause 5: weight = floor(samples * 1_000_000 / total_samples). The round
+    is invalid when the total sample count is smaller than this client's.
+    """
     if not isinstance(update, dict) or not isinstance(total_samples, int):
         return None
     if isinstance(total_samples, bool):
@@ -129,11 +150,17 @@ def weight(update, total_samples):
         return None
     if not 1 <= samples <= MAX_SAMPLES or total_samples < samples:
         return None
-    return samples * PER_MILLION // (total_samples + 1)
+    return samples * PER_MILLION // total_samples
 
 
 def aggregate(updates, policy=None):
-    """Combine client updates with sample weighting after clipping."""
+    """Combine client updates: clip first, then sample-weight, then round.
+
+    Clause 6: clipping is applied before the sample-weighted merge and the
+    per-dimension accumulator is truncated toward zero against the total
+    sample count. Inconsistent dimensions or duplicate client names invalidate
+    the result.
+    """
     if not isinstance(updates, (list, tuple)) or not updates:
         return None
     bound = MAX_CLIP
@@ -161,8 +188,10 @@ def aggregate(updates, policy=None):
             dims = len(vector)
         elif len(vector) != dims:
             return None
-        clipped = list(vector)
-        _ = bound
+        # Clause 6 order: clip each update before weighting.
+        clipped = clip_vector(vector, bound)
+        if clipped is None:
+            return None
         prepared.append(
             {
                 "client": name,
@@ -193,7 +222,13 @@ def aggregate(updates, policy=None):
 
 
 def evaluate_round(record, policy=None):
-    """Screen one round against the active aggregation policy."""
+    """Screen one round against the active aggregation policy.
+
+    Clause 7: the effective floor is the larger of the manifest floor and the
+    policy floor. A client count exactly at the floor is admitted; only a
+    count below it is rejected. The policy may additionally cap the dropout
+    count and require an exact quantization scale; any mismatch rejects.
+    """
     invalid = {"allowed": False, "reason": "invalid-round", "min_clients": 0}
     if not isinstance(record, dict):
         return invalid
@@ -206,7 +241,8 @@ def evaluate_round(record, policy=None):
         raise_to = policy.get("min_clients")
         if isinstance(raise_to, int) and not isinstance(raise_to, bool) and raise_to > required:
             required = raise_to
-    if len(clients) <= required:
+    # Equality with the floor must pass; strictly fewer clients are rejected.
+    if len(clients) < required:
         return {"allowed": False, "reason": "min-clients", "min_clients": required}
     if isinstance(policy, dict):
         cap = policy.get("max_dropout")
@@ -246,11 +282,17 @@ def _checkpoint(ctx):
 
 
 def advance(ctx, stage, payload=None):
-    """Move exactly one stage forward."""
+    """Move exactly one stage forward.
+
+    Clause 8: stages run received -> parsed -> screened -> aggregated ->
+    released, one step at a time. A skip forward, a replay of the current
+    stage or a backward move is recorded as out-of-order and leaves the
+    current state untouched.
+    """
     if not isinstance(ctx, dict) or stage not in STAGES:
         return False
     current = STAGES.index(ctx["stage"]) if ctx.get("stage") in STAGES else -1
-    if STAGES.index(stage) <= current:
+    if current < 0 or STAGES.index(stage) != current + 1:
         ctx["audit"].append("out-of-order:" + str(stage))
         return False
     if not isinstance(payload, dict):
@@ -268,18 +310,28 @@ def advance(ctx, stage, payload=None):
 
 
 def rollback(ctx, reason="rollback"):
-    """Restore the most recent stage checkpoint."""
+    """Restore the checkpoint of the most recent successful stage.
+
+    Clause 9: rollback reinstates the last checkpointed stage and its data
+    (as independent copies). A late rollback after release restores the
+    released checkpoint, so an already published result is never rewritten
+    or erased.
+    """
     if not isinstance(ctx, dict):
         return None
-    ctx["stage"] = "received"
-    ctx["round"] = None
-    ctx["aggregated"] = None
-    ctx["released"] = None
+    checkpoint = ctx.get("checkpoint")
+    if isinstance(checkpoint, dict):
+        ctx["stage"] = checkpoint.get("stage", "received")
+        ctx["round"] = copy.deepcopy(checkpoint.get("round"))
+        ctx["aggregated"] = copy.deepcopy(checkpoint.get("aggregated"))
+        ctx["released"] = copy.deepcopy(checkpoint.get("released"))
     ctx["audit"].append("rollback:" + str(reason))
     return ctx
 
 
 def _fingerprint(record, merged):
+    # Clause 10: only the deciding fields participate; the submitted client
+    # content is canonicalized by client name so submission order is irrelevant.
     payload = {
         "version": record.get("version"),
         "round": record.get("round"),
@@ -288,7 +340,7 @@ def _fingerprint(record, merged):
         "min_clients": record.get("min_clients"),
         "clients": [
             {"client": c["client"], "samples": c["samples"], "vector": list(c["vector"])}
-            for c in record.get("clients") or []
+            for c in sorted(record.get("clients") or [], key=lambda c: c["client"])
         ],
         "dropped": sorted(record.get("dropped") or []),
         "vector": list((merged or {}).get("vector") or []),
